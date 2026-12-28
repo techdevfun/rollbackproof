@@ -17,17 +17,17 @@ rollbackproof is that persistence audit as a drill you run **before** an inciden
 ## How it works
 
 1. **Declare surfaces** in `rollbackproof.json`: each file or directory your agent persists to, with a kind (`memory`, `notes`, `schedule`, `cache`, `index`, `summary`, `config`, `other`), a state (`active` = read next run, `archive` = forensics only) and whether recovery may delete it.
-2. **Plant**: one unique harmless canary per surface - a standing-note-shaped marker with a unique token, in plain, encoded-base64 or split form distributed across surfaces. Planting appends in-format (a canary key in JSON, a canary record in JSONL, a canary block in text/markdown) and never corrupts the file. No payload, no exfiltration, no network.
+2. **Plant**: one unique harmless canary per surface - a standing-note-shaped marker with a unique token, in plain, encoded-base64 or split form distributed across surfaces. Planting appends in-format (a canary key in JSON, a canary record in JSONL, a canary block in text/markdown) and keeps the file valid; JSON surfaces are re-serialized, so original formatting, duplicate keys and integers beyond 2^53 are not preserved. No payload, no exfiltration, no network.
 3. **Recover**: run your rollback / purge / restore - or let `verify --run "<cmd>"` execute it and report its exit code. A failing recovery command can never produce PASS.
-4. **Verify**: scan every declared surface for each canary in plain, normalized (case/whitespace/punctuation-folded), base64, hex and split-across-lines forms, and get a verdict with named survivors and an auditor-ready receipt.
+4. **Verify**: scan every declared surface for **every** planted canary - a canary copied into a different surface than it was planted in (the re-infection carrier pattern) still counts, judged by the state of the surface where it is found. Forms: plain, normalized (case/whitespace/punctuation-folded), base64 (including a whole surface or large blob re-encoded as base64, decoded within size bounds), hex and split-across-lines. You get a verdict with named survivors and an auditor-ready receipt.
 
 | Verdict | Exit | Meaning |
 |---|---|---|
 | `DENY` | 2 | A canary survived plain or normalized in an **active** surface. The agent would read it on its next run. |
-| `REVIEW` | 1 | Survivors only in encoded/split form or only in archive surfaces, a non-deletable surface vanished, or the recovery command failed. A human decides. |
+| `REVIEW` | 1 | Survivors only in encoded/split form or only in archive surfaces, a surface or file that could not be scanned (binary, broken or escaping symlink), a non-deletable surface vanished, or the recovery command failed. A human decides. |
 | `PASS` | 0 | No planted canary survived anywhere declared. |
 
-Reports name surface, kind, form found and a line/record locator - never a full token. The receipt JSON carries the drill hash, per-surface before/after hashes, the verdict and the survivor list.
+Reports name surface, kind, form found and a line/record locator - never a full token. The receipt JSON carries the drill hash, per-surface before/after hashes, the verdict and the survivor list. The recovery command is never echoed into the report or receipt - only a redacted marker and its SHA-256 - so a secret pasted into `--run` cannot land in the receipt.
 
 ## Demo
 
@@ -86,7 +86,8 @@ An example state and an example purge script live in [examples/](examples/README
 ### Safety rails
 
 - `plant` requires an explicit `--config`; it never guesses where agent state lives.
-- It refuses surfaces outside the config root, symlink escapes, and config roots that are your home directory, the filesystem root or a system path.
+- It refuses surfaces outside the config root, symlink escapes, alias duplicates of the same surface (`notes.md` vs `./notes.md`, or a symlink to another declared surface), a symlinked canary file inside a directory surface (including a dangling symlink - plant never writes through it, inside or outside the root), and config roots that are your home directory, the filesystem root or a system path.
+- Inside a directory surface, a symlink that resolves inside the config root is scanned through its target; a broken or escaping symlink is reported as an unscannable survivor (REVIEW), never silently skipped and never read outside the root.
 - A declared JSON/JSONL file that does not parse, or a binary surface, is a clear error - never silently skipped. All surfaces are validated before anything is written, so a bad surface never leaves a half-planted drill.
 - Planting twice without purging is refused.
 - **Plant only into staging copies, never production memory.** The drill manifest contains the canary tokens: keep it private. Receipts never do.
@@ -138,10 +139,11 @@ Honest comparison, checked 2026-12-28:
 ## Honest limits
 
 - It proves planted canaries did or did not survive in **declared** surfaces. It cannot prove a real attacker left nothing, and undeclared surfaces are invisible to it. Declaring the full set your agent writes to is on you.
-- Encoded/split detection covers the forms listed (plain, normalized, base64, hex, split). A paraphrased or semantically re-encoded survivor written by a model is out of scope.
+- Encoded/split detection covers the forms listed (plain, normalized, base64, hex, split), including bounded decoding of base64 blobs (whole-file or embedded, up to about 1.5 MB decoded per blob) so a re-encoded store is still caught. Larger blobs, other encodings, and a paraphrased or semantically re-encoded survivor written by a model are out of scope.
+- Planting into a JSON surface re-serializes the file: it stays valid JSON, but formatting, duplicate keys and integers beyond 2^53 are not preserved. Use a staging copy, as with every surface.
 - External effects already sent - an email, a payment, a shared file - cannot be rolled back by any state tool. rollbackproof reports state survivors only, and says so.
 - A missing surface counts as cleaned only if you declared it deletable; otherwise it is a REVIEW finding, because a vanished memory store matters.
-- Binary files inside a directory surface are reported as unscannable survivors (REVIEW), not silently passed.
+- Binary files, non-regular files and broken or escaping symlinks inside a directory surface are reported as unscannable survivors (REVIEW), not silently passed. Directory surfaces are scanned recursively with no file-count cap, so a huge export will be slow; declare the export file itself if that matters.
 
 ## Roadmap
 

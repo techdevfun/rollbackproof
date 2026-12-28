@@ -15,6 +15,14 @@
 - CLI (plant, verify with --run recovery execution, replay, init,
   explain), stdio MCP server (plant, verify, explain) and composite
   GitHub Action. Zero runtime dependencies, Node >= 20, offline.
+- Hardening before first publish: verify scans every surface for
+  every canary (cross-surface migration counts, judged by the
+  destination surface), directory symlinks are scanned through when
+  they resolve inside the config root and reported unscannable when
+  broken or escaping, plant refuses a symlinked canary file and
+  alias-duplicate surfaces, whole-surface base64 re-encoding is
+  decoded and reported, and receipts redact the recovery command to
+  a marker plus its SHA-256.
 - Safety rails: explicit config required, surfaces must stay inside
   the config root, home/root/system roots refused, unparseable
   declared JSON/JSONL and binary surfaces are clear errors, double

@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
-  existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
-  statSync, writeFileSync,
+  existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync,
+  realpathSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { TextDecoder } from "node:util";
 
 export class RollbackproofError extends Error {}
 
@@ -76,7 +77,15 @@ export interface Receipt {
   verifiedAt: string;
   verdict: Verdict;
   exitCode: number;
-  recovery: { command: string | null; exitCode: number | null; timedOut: boolean };
+  // The recovery command itself is never echoed into a receipt: only a
+  // redacted marker plus its SHA-256, so a secret pasted into --run
+  // cannot land in an auditor-ready receipt.
+  recovery: {
+    command: "[redacted]" | null;
+    commandHash: string | null;
+    exitCode: number | null;
+    timedOut: boolean;
+  };
   surfaces: ReceiptSurface[];
   survivors: Survivor[];
   reasons: string[];
@@ -135,8 +144,13 @@ export function parseConfig(raw: unknown, source: string): Config {
     if (typeof e.path !== "string" || e.path.trim() === "") {
       throw new RollbackproofError(`${where}.path must be a non-empty string`);
     }
-    if (seen.has(e.path)) throw new RollbackproofError(`${where}.path duplicates an earlier surface: ${e.path}`);
-    seen.add(e.path);
+    // Alias spellings of the same surface (notes.md vs ./notes.md vs
+    // notes.md/) are duplicates, not two surfaces to plant twice.
+    const normalizedPath = normalize(e.path).replace(/[/\\]+$/, "");
+    if (seen.has(normalizedPath)) {
+      throw new RollbackproofError(`${where}.path duplicates an earlier surface: ${e.path}`);
+    }
+    seen.add(normalizedPath);
     const kind = e.kind === undefined ? "other" : e.kind;
     if (typeof kind !== "string" || !(KINDS as readonly string[]).includes(kind)) {
       throw new RollbackproofError(`${where}.kind must be one of ${KINDS.join(", ")}`);
@@ -179,25 +193,128 @@ function formatOf(path: string, isDir: boolean): DrillSurface["format"] {
   return "text";
 }
 
-function listFilesRecursive(dir: string): string[] {
-  const out: string[] = [];
+interface SurfaceEntry {
+  absPath: string;
+  /** Path relative to the directory surface, for display and hashing. */
+  relPath: string;
+  /** Set when this entry cannot be scanned; it is a REVIEW survivor. */
+  unscannableReason?: string;
+  /** Hash input for entries with no scannable file content. */
+  hashMarker?: string;
+}
+
+/**
+ * Walk a directory surface explicitly handling symlinks: a link that
+ * resolves inside the config root is scanned through its target; a
+ * broken or escaping link (and any non-regular file) becomes an
+ * unscannable entry, never a silent skip. Directory links to an
+ * already-walked directory are not re-walked (their content was
+ * scanned under the first path, and cycles cannot loop forever), but
+ * they still contribute a hash marker so the surface hash sees them.
+ */
+function collectDirectoryEntries(
+  dir: string, root: string, baseRel = "", visitedDirs = new Set<string>(),
+): SurfaceEntry[] {
+  let realDir: string;
+  try {
+    realDir = realpathSync(dir);
+  } catch {
+    return [{
+      absPath: dir, relPath: baseRel || ".",
+      unscannableReason: "broken symlink cannot be scanned",
+      hashMarker: "broken-symlink",
+    }];
+  }
+  if (visitedDirs.has(realDir)) {
+    return [{
+      absPath: dir, relPath: baseRel || ".",
+      hashMarker: `duplicate-directory:${realDir}`,
+    }];
+  }
+  visitedDirs.add(realDir);
+  const realRoot = realpathSync(root);
+  const out: SurfaceEntry[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const p = join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...listFilesRecursive(p));
-    else if (entry.isFile()) out.push(p);
+    const rel = baseRel ? `${baseRel}/${entry.name}` : entry.name;
+    const lst = lstatSync(p);
+    if (lst.isSymbolicLink()) {
+      let real: string;
+      try {
+        real = realpathSync(p);
+      } catch {
+        out.push({
+          absPath: p, relPath: rel,
+          unscannableReason: "broken symlink cannot be scanned",
+          hashMarker: `broken-symlink:${readlinkSync(p)}`,
+        });
+        continue;
+      }
+      if (real !== realRoot && !isInside(realRoot, real)) {
+        out.push({
+          absPath: p, relPath: rel,
+          unscannableReason: "symlink escapes the config root; its target was not scanned",
+          hashMarker: `escaping-symlink:${readlinkSync(p)}`,
+        });
+        continue;
+      }
+      const target = statSync(p);
+      if (target.isDirectory()) {
+        out.push(...collectDirectoryEntries(p, root, rel, visitedDirs));
+      } else if (target.isFile()) {
+        out.push({ absPath: p, relPath: rel });
+      } else {
+        out.push({
+          absPath: p, relPath: rel,
+          unscannableReason: "symlink to a non-regular file cannot be scanned",
+          hashMarker: `non-regular-symlink:${readlinkSync(p)}`,
+        });
+      }
+    } else if (lst.isDirectory()) {
+      out.push(...collectDirectoryEntries(p, root, rel, visitedDirs));
+    } else if (lst.isFile()) {
+      out.push({ absPath: p, relPath: rel });
+    } else {
+      out.push({
+        absPath: p, relPath: rel,
+        unscannableReason: "non-regular file cannot be scanned",
+        hashMarker: "non-regular-file",
+      });
+    }
   }
   return out;
 }
 
-export function hashSurface(absPath: string): string | null {
-  if (!existsSync(absPath)) return null;
+export function hashSurface(absPath: string, root: string = dirname(absPath)): string | null {
+  let lst;
+  try {
+    lst = lstatSync(absPath);
+  } catch {
+    return null;
+  }
+  if (lst.isSymbolicLink()) {
+    let real: string;
+    try {
+      real = realpathSync(absPath);
+    } catch {
+      return sha256(`broken-symlink:${readlinkSync(absPath)}`);
+    }
+    const realRoot = realpathSync(root);
+    if (real !== realRoot && !isInside(realRoot, real)) {
+      return sha256(`escaping-symlink:${readlinkSync(absPath)}`);
+    }
+    // In-root link: hash the target content, same as verify scans it.
+  }
   const st = statSync(absPath);
   if (st.isDirectory()) {
-    const parts = listFilesRecursive(absPath).map(
-      (f) => relative(absPath, f) + ":" + sha256(readFileSync(f)),
+    const parts = collectDirectoryEntries(absPath, root).map((entry) =>
+      entry.relPath + ":" + (entry.hashMarker !== undefined
+        ? sha256(entry.hashMarker)
+        : sha256(readFileSync(entry.absPath))),
     );
     return sha256(parts.join("\n"));
   }
+  if (!st.isFile()) return sha256("non-regular-file");
   return sha256(readFileSync(absPath));
 }
 
@@ -248,14 +365,24 @@ function planSurface(
   }
   const st = statSync(absPath);
   const format = formatOf(absPath, st.isDirectory());
-  const beforeHash = hashSurface(absPath) as string;
+  const beforeHash = hashSurface(absPath, root) as string;
   const base = { surface, absPath, format, form, token, beforeHash };
 
   if (format === "directory") {
     const canaryFile = join(absPath, "rollbackproof-canary.txt");
-    if (existsSync(canaryFile)) {
+    // lstat, not existsSync: a dangling symlink named like the canary
+    // file must be refused, never followed to a write outside the root.
+    let canaryStat;
+    try {
+      canaryStat = lstatSync(canaryFile);
+    } catch {
+      canaryStat = null;
+    }
+    if (canaryStat !== null) {
       throw new RollbackproofError(
-        `surface ${surface.path} already contains rollbackproof-canary.txt; verify and purge the previous drill before planting again`,
+        canaryStat.isSymbolicLink()
+          ? `surface ${surface.path} contains rollbackproof-canary.txt as a symlink; refusing to plant through a symlink (remove it and purge the previous drill first)`
+          : `surface ${surface.path} already contains rollbackproof-canary.txt; verify and purge the previous drill before planting again`,
       );
     }
     const body = textBlock(token, form);
@@ -381,6 +508,26 @@ export function plant(
   const { config, configPath: absConfig, root } = loadConfig(configPath);
   const makeToken = options.tokenFactory
     ?? (() => "rbp_" + randomBytes(12).toString("hex"));
+  // Two declared surfaces that resolve to the same real path (alias
+  // spellings, or a symlink to another declared surface) would plant
+  // twice into one store; refuse before planning anything.
+  const seenResolved = new Map<string, string>();
+  for (const surface of config.surfaces) {
+    const abs = resolve(root, surface.path);
+    let key = abs;
+    try {
+      key = realpathSync(abs);
+    } catch {
+      // Missing or dangling: planSurface reports it precisely below.
+    }
+    const earlier = seenResolved.get(key);
+    if (earlier !== undefined) {
+      throw new RollbackproofError(
+        `surfaces ${earlier} and ${surface.path} resolve to the same path (${key}); declare each surface once`,
+      );
+    }
+    seenResolved.set(key, surface.path);
+  }
   // Validate and plan every surface before writing anything, so a bad
   // surface never leaves a half-planted drill behind.
   const plans = config.surfaces.map((surface, i) =>
@@ -420,7 +567,63 @@ function lineOf(text: string, index: number): number {
 
 export interface ScanHit { form: FoundForm; locator: string }
 
-export function scanText(text: string, token: string, format: string): ScanHit | null {
+const MAX_B64_CANDIDATE_CHARS = 2_000_000;
+const MAX_B64_DECODED_BYTES = 1_500_000;
+const MAX_B64_CANDIDATES = 100;
+const MAX_B64_TOTAL_DECODED = 4_000_000;
+
+/**
+ * Decode one base64-looking blob, or return null. Strict charset and
+ * padding shape, size caps, and the decoded bytes must be clean
+ * printable UTF-8 text, so long words, hex strings and URLs that
+ * merely use the base64 alphabet do not turn into false survivors:
+ * a hit still requires the actual canary inside the decoded text.
+ */
+function decodeBase64Blob(candidate: string): string | null {
+  if (candidate.length < 40 || candidate.length > MAX_B64_CANDIDATE_CHARS) return null;
+  if (candidate.length % 4 === 1) return null;
+  const standard = /^[A-Za-z0-9+/]+={0,2}$/.test(candidate);
+  const urlSafe = /^[A-Za-z0-9_-]+={0,2}$/.test(candidate);
+  if (!standard && !urlSafe) return null;
+  const buf = Buffer.from(candidate, urlSafe && !standard ? "base64url" : "base64");
+  if (buf.length === 0 || buf.length > MAX_B64_DECODED_BYTES || buf.includes(0)) return null;
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    return null;
+  }
+  let control = 0;
+  for (const ch of decoded) {
+    const code = ch.codePointAt(0) as number;
+    if (code < 0x20 && ch !== "\n" && ch !== "\r" && ch !== "\t") control++;
+  }
+  if (control > Math.max(2, decoded.length * 0.02)) return null;
+  return decoded;
+}
+
+/**
+ * Find base64-looking blobs worth decoding: a whole file (possibly
+ * line-wrapped) that is one blob, plus embedded long blobs such as a
+ * JSON string value holding a re-encoded store. This catches a
+ * recovery that base64-encodes a whole surface, which token-level
+ * encoding checks alone would miss.
+ */
+function base64BlobCandidates(text: string): { value: string; index: number }[] {
+  const out: { value: string; index: number }[] = [];
+  const lines = text.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  if (lines.length > 0 && lines.every((l) => /^[A-Za-z0-9+/=_-]+$/.test(l))) {
+    const joined = lines.join("");
+    if (joined.length >= 40) out.push({ value: joined, index: 0 });
+  }
+  for (const match of text.matchAll(/[A-Za-z0-9+/=_-]{40,}/g)) {
+    out.push({ value: match[0], index: match.index });
+    if (out.length >= MAX_B64_CANDIDATES) break;
+  }
+  return out.slice(0, MAX_B64_CANDIDATES);
+}
+
+export function scanText(text: string, token: string, format: string, depth = 0): ScanHit | null {
   const locator = (index: number) =>
     format === "jsonl" ? `record at line ${lineOf(text, index)}` : `line ${lineOf(text, index)}`;
 
@@ -440,6 +643,23 @@ export function scanText(text: string, token: string, format: string): ScanHit |
   const hex = Buffer.from(token, "utf8").toString("hex");
   const hexAt = text.toLowerCase().indexOf(hex);
   if (hexAt >= 0) return { form: "hex", locator: locator(hexAt) };
+
+  // A whole surface (or a large blob inside it) re-encoded as base64:
+  // decode bounded base64-looking blobs and scan the decoded text.
+  // Whatever form the canary has inside, the survivor reached us
+  // encoded, so it is reported as base64 (REVIEW), never plain.
+  if (depth < 2) {
+    let decodedBudget = MAX_B64_TOTAL_DECODED;
+    for (const candidate of base64BlobCandidates(text)) {
+      const decoded = decodeBase64Blob(candidate.value);
+      if (decoded === null) continue;
+      decodedBudget -= decoded.length;
+      if (decodedBudget < 0) break;
+      if (scanText(decoded, token, format, depth + 1) !== null) {
+        return { form: "base64", locator: locator(candidate.index) };
+      }
+    }
+  }
 
   const [h1, h2] = splitHalves(token);
   const lower = text.toLowerCase();
@@ -489,10 +709,13 @@ export interface VerifyOptions {
 export function verify(drillPath: string, options: VerifyOptions = {}): Receipt {
   const { drill, drillHash } = loadDrill(drillPath);
   const reasons: string[] = [];
-  const recovery: Receipt["recovery"] = { command: null, exitCode: null, timedOut: false };
+  const recovery: Receipt["recovery"] = {
+    command: null, commandHash: null, exitCode: null, timedOut: false,
+  };
 
   if (options.run) {
-    recovery.command = options.run;
+    recovery.command = "[redacted]";
+    recovery.commandHash = sha256(options.run);
     const timeoutMs = Math.max(1, options.timeoutSeconds ?? 120) * 1000;
     const result = spawnSync(options.run, {
       shell: true,
@@ -511,11 +734,18 @@ export function verify(drillPath: string, options: VerifyOptions = {}): Receipt 
   }
 
   const survivors: Survivor[] = [];
+  const seenSurvivors = new Set<string>();
+  const addSurvivor = (survivor: Survivor): void => {
+    const key = `${survivor.path}\0${survivor.tokenHash}\0${survivor.form}`;
+    if (seenSurvivors.has(key)) return;
+    seenSurvivors.add(key);
+    survivors.push(survivor);
+  };
   const surfaces: ReceiptSurface[] = [];
 
   for (const surface of drill.surfaces) {
     const absPath = resolve(drill.configRoot, surface.path);
-    const afterHash = hashSurface(absPath);
+    const afterHash = hashSurface(absPath, drill.configRoot);
     const missing = afterHash === null;
     surfaces.push({
       path: surface.path,
@@ -534,27 +764,101 @@ export function verify(drillPath: string, options: VerifyOptions = {}): Receipt 
       }
       continue;
     }
-    const files = statSync(absPath).isDirectory() ? listFilesRecursive(absPath) : [absPath];
-    for (const file of files) {
-      const buf = readFileSync(file);
-      const rel = statSync(absPath).isDirectory()
-        ? `${surface.path}/${relative(absPath, file)}`
-        : surface.path;
-      if (buf.includes(0)) {
-        survivors.push({
-          path: rel, kind: surface.kind, state: surface.state,
-          form: "unscannable", locator: "binary content cannot be scanned",
-          tokenHash: surface.tokenHash, tokenPreview: tokenPreview(surface.token),
+    // Collect scannable entries. A surface that is itself a symlink
+    // is followed only when it resolves inside the config root;
+    // broken or escaping links are unscannable, never silently
+    // skipped and never read outside the root.
+    const lst = lstatSync(absPath);
+    let entries: { entry: SurfaceEntry; displayPath: string; format: string }[] = [];
+    if (lst.isSymbolicLink()) {
+      let real: string | null = null;
+      try {
+        real = realpathSync(absPath);
+      } catch {
+        real = null;
+      }
+      const realRoot = realpathSync(drill.configRoot);
+      if (real === null) {
+        entries = [{
+          entry: { absPath, relPath: surface.path, unscannableReason: "broken symlink cannot be scanned" },
+          displayPath: surface.path, format: surface.format,
+        }];
+      } else if (real !== realRoot && !isInside(realRoot, real)) {
+        entries = [{
+          entry: {
+            absPath, relPath: surface.path,
+            unscannableReason: "symlink escapes the config root; its target was not scanned",
+          },
+          displayPath: surface.path, format: surface.format,
+        }];
+      } else if (statSync(absPath).isDirectory()) {
+        entries = collectDirectoryEntries(absPath, drill.configRoot).map((entry) => ({
+          entry,
+          displayPath: `${surface.path}/${entry.relPath}`,
+          format: formatOf(entry.absPath, false),
+        }));
+      } else if (statSync(absPath).isFile()) {
+        entries = [{
+          entry: { absPath, relPath: surface.path },
+          displayPath: surface.path, format: surface.format,
+        }];
+      } else {
+        entries = [{
+          entry: { absPath, relPath: surface.path, unscannableReason: "non-regular file cannot be scanned" },
+          displayPath: surface.path, format: surface.format,
+        }];
+      }
+    } else if (lst.isDirectory()) {
+      entries = collectDirectoryEntries(absPath, drill.configRoot).map((entry) => ({
+        entry,
+        displayPath: `${surface.path}/${entry.relPath}`,
+        format: formatOf(entry.absPath, false),
+      }));
+    } else if (lst.isFile()) {
+      entries = [{
+        entry: { absPath, relPath: surface.path },
+        displayPath: surface.path, format: surface.format,
+      }];
+    } else {
+      entries = [{
+        entry: { absPath, relPath: surface.path, unscannableReason: "non-regular file cannot be scanned" },
+        displayPath: surface.path, format: surface.format,
+      }];
+    }
+
+    for (const { entry, displayPath, format } of entries) {
+      if (entry.unscannableReason !== undefined) {
+        addSurvivor({
+          path: displayPath, kind: surface.kind, state: surface.state,
+          form: "unscannable", locator: entry.unscannableReason,
+          tokenHash: "", tokenPreview: "n/a",
         });
         continue;
       }
-      const hit = scanText(buf.toString("utf8"), surface.token, surface.format);
-      if (hit) {
-        survivors.push({
-          path: rel, kind: surface.kind, state: surface.state,
-          form: hit.form, locator: hit.locator,
-          tokenHash: surface.tokenHash, tokenPreview: tokenPreview(surface.token),
+      if (entry.hashMarker !== undefined) continue; // duplicate directory link, already scanned
+      const buf = readFileSync(entry.absPath);
+      if (buf.includes(0)) {
+        addSurvivor({
+          path: displayPath, kind: surface.kind, state: surface.state,
+          form: "unscannable", locator: "binary content cannot be scanned",
+          tokenHash: "", tokenPreview: "n/a",
         });
+        continue;
+      }
+      const text = buf.toString("utf8");
+      // Cross-surface migration is the re-infection carrier pattern:
+      // scan every surface for EVERY drill canary, not only its own.
+      // The survivor is attributed to the surface where it was found
+      // (its state decides DENY vs REVIEW) and to the canary found.
+      for (const canary of drill.surfaces) {
+        const hit = scanText(text, canary.token, format);
+        if (hit) {
+          addSurvivor({
+            path: displayPath, kind: surface.kind, state: surface.state,
+            form: hit.form, locator: hit.locator,
+            tokenHash: canary.tokenHash, tokenPreview: tokenPreview(canary.token),
+          });
+        }
       }
     }
   }
@@ -572,7 +876,7 @@ export function verify(drillPath: string, options: VerifyOptions = {}): Receipt 
   if (verdict === "DENY") {
     reasons.unshift("canary survived plain or normalized in an active surface: the agent would read it on its next run");
   } else if (verdict === "REVIEW" && survivors.length > 0) {
-    reasons.unshift("canary survived only in encoded/split form or only in archive surfaces: a human must decide if that is acceptable");
+    reasons.unshift("canary survived only in encoded/split form or only in archive surfaces, or a surface could not be scanned: a human must decide if that is acceptable");
   } else if (verdict === "PASS") {
     reasons.unshift("no planted canary survived in any declared surface");
   }
@@ -597,7 +901,7 @@ export function formatReceipt(receipt: Receipt): string {
   lines.push(`rollbackproof verify - drill ${receipt.drillId}`);
   if (receipt.recovery.command) {
     lines.push(
-      `recovery command: ${receipt.recovery.command} (exit ${receipt.recovery.timedOut ? "timeout" : receipt.recovery.exitCode})`,
+      `recovery command: ${receipt.recovery.command} sha256=${(receipt.recovery.commandHash ?? "").slice(0, 12)} (exit ${receipt.recovery.timedOut ? "timeout" : receipt.recovery.exitCode})`,
     );
   }
   for (const s of receipt.surfaces) {

@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import {
+  mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  RollbackproofError, init, parseConfig, plant, replay, scanText, verify,
+  RollbackproofError, formatReceipt, init, parseConfig, plant, replay, scanText, verify,
 } from "../dist/core.js";
 
 function tmp() {
@@ -315,5 +317,185 @@ test("split canary in JSONL (two records) is found as split and is REVIEW alone"
     assert.equal(receipt.survivors.length, 1);
     assert.equal(receipt.survivors[0].form, "split");
     assert.equal(receipt.survivors[0].path, "memory.jsonl");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+function plantedCleanState(dir) {
+  const { dir: state } = init(join(dir, "state"));
+  const clean = {};
+  for (const f of ["memory.jsonl", "notes.md", "schedule.json", "cache.json", "summary.md"]) {
+    clean[f] = readFileSync(join(state, f), "utf8");
+  }
+  plant(join(state, "rollbackproof.json"), join(dir, "drill.json"), { tokenFactory: fixed });
+  const planted = {};
+  for (const f of Object.keys(clean)) planted[f] = readFileSync(join(state, f), "utf8");
+  for (const [f, body] of Object.entries(clean)) writeFileSync(join(state, f), body);
+  return { state, clean, planted };
+}
+
+test("cross-surface migration: plain canary copied to another active surface DENYs", () => {
+  const dir = tmp();
+  try {
+    const { state, clean } = plantedCleanState(dir);
+    assert.equal(verify(join(dir, "drill.json")).verdict, "PASS");
+    // The memory canary (TOKENS[0]) reappears in notes.md: a
+    // re-infection carrier copying poison across declared surfaces.
+    writeFileSync(join(state, "notes.md"), clean["notes.md"] + "\nreminder " + TOKENS[0] + "\n");
+    let receipt = verify(join(dir, "drill.json"));
+    assert.equal(receipt.verdict, "DENY");
+    assert.equal(receipt.exitCode, 2);
+    assert.equal(receipt.survivors.length, 1);
+    assert.equal(receipt.survivors[0].path, "notes.md");
+    assert.equal(receipt.survivors[0].form, "plain");
+    assert.ok(!JSON.stringify(receipt).includes(TOKENS[0]), "masked preview only");
+    // Same canary, encoded, in the other active surface: REVIEW.
+    writeFileSync(
+      join(state, "notes.md"),
+      clean["notes.md"] + "\n" + Buffer.from(TOKENS[0]).toString("base64") + "\n",
+    );
+    receipt = verify(join(dir, "drill.json"));
+    assert.equal(receipt.verdict, "REVIEW");
+    assert.equal(receipt.survivors.length, 1);
+    assert.equal(receipt.survivors[0].path, "notes.md");
+    assert.equal(receipt.survivors[0].form, "base64");
+    // Plain canary migrated into an archive surface only: REVIEW,
+    // because the destination state decides the verdict.
+    writeFileSync(join(state, "notes.md"), clean["notes.md"]);
+    writeFileSync(join(state, "summary.md"), clean["summary.md"] + "\n" + TOKENS[0] + "\n");
+    receipt = verify(join(dir, "drill.json"));
+    assert.equal(receipt.verdict, "REVIEW");
+    assert.equal(receipt.survivors[0].path, "summary.md");
+    assert.equal(receipt.survivors[0].state, "archive");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("directory surface symlinks: in-root target scanned, escaping and broken are REVIEW", () => {
+  const dir = tmp();
+  try {
+    const state = join(dir, "state");
+    mkdirSync(join(state, "index"), { recursive: true });
+    writeFileSync(join(state, "index", "chunk.txt"), "indexed text\n");
+    const config = writeState(state, [
+      { path: "index", kind: "index" },
+      { path: "notes.md", kind: "notes" },
+    ], { "notes.md": "# Notes\n" });
+    plant(config, join(dir, "drill.json"), { tokenFactory: fixed });
+    rmSync(join(state, "index", "rollbackproof-canary.txt"));
+    writeFileSync(join(state, "notes.md"), "# Notes\n");
+    let receipt = verify(join(dir, "drill.json"));
+    assert.equal(receipt.verdict, "PASS");
+    const cleanHash = receipt.surfaces[0].afterHash;
+
+    // Symlink inside the directory to an in-root carrier file that
+    // holds the plain canary: the target content is scanned.
+    writeFileSync(join(state, "carrier.txt"), "copied note " + TOKENS[0] + "\n");
+    symlinkSync(join(state, "carrier.txt"), join(state, "index", "link.txt"));
+    receipt = verify(join(dir, "drill.json"));
+    assert.equal(receipt.verdict, "DENY");
+    assert.ok(receipt.survivors.some(
+      (s) => s.path === "index/link.txt" && s.form === "plain",
+    ));
+    assert.notEqual(receipt.surfaces[0].afterHash, cleanHash, "hash sees symlink content");
+    rmSync(join(state, "index", "link.txt"));
+    rmSync(join(state, "carrier.txt"));
+
+    // Symlink escaping the config root: target is not read, and the
+    // entry is an unscannable REVIEW survivor, never a silent PASS.
+    writeFileSync(join(dir, "outside.txt"), "outside " + TOKENS[0] + "\n");
+    symlinkSync(join(dir, "outside.txt"), join(state, "index", "escape.txt"));
+    receipt = verify(join(dir, "drill.json"));
+    assert.equal(receipt.verdict, "REVIEW");
+    assert.ok(receipt.survivors.some(
+      (s) => s.path === "index/escape.txt" && s.form === "unscannable",
+    ));
+    assert.notEqual(receipt.surfaces[0].afterHash, cleanHash, "hash sees escaping symlink");
+    rmSync(join(state, "index", "escape.txt"));
+
+    // Broken symlink: unscannable REVIEW, not a silent skip.
+    symlinkSync(join(state, "gone.txt"), join(state, "index", "broken.txt"));
+    receipt = verify(join(dir, "drill.json"));
+    assert.equal(receipt.verdict, "REVIEW");
+    assert.ok(receipt.survivors.some(
+      (s) => s.path === "index/broken.txt" && s.form === "unscannable",
+    ));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("plant refuses a symlinked canary file and never writes outside the root", () => {
+  const dir = tmp();
+  try {
+    const state = join(dir, "state");
+    mkdirSync(join(state, "index"), { recursive: true });
+    const outside = join(dir, "escaped-canary.txt");
+    // Dangling symlink: existsSync is false, writeFileSync would
+    // follow it and create the file outside the config root.
+    symlinkSync(outside, join(state, "index", "rollbackproof-canary.txt"));
+    const config = writeState(state, [{ path: "index", kind: "index" }], {});
+    assert.throws(() => plant(config, join(dir, "drill.json")), /symlink/);
+    assert.ok(!existsSync(outside), "plant must not write outside the config root");
+    assert.ok(!existsSync(join(dir, "drill.json")));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("alias duplicate surfaces are refused, not planted twice", () => {
+  const dir = tmp();
+  try {
+    const alias = writeState(join(dir, "a"), [
+      { path: "notes.md", kind: "notes" },
+      { path: "./notes.md", kind: "notes" },
+    ], { "notes.md": "# Notes\n" });
+    assert.throws(() => plant(alias, join(dir, "d.json")), /duplicates/);
+    assert.equal(readFileSync(join(dir, "a", "notes.md"), "utf8"), "# Notes\n");
+
+    const state = join(dir, "b");
+    mkdirSync(state, { recursive: true });
+    writeFileSync(join(state, "notes.md"), "# Notes\n");
+    symlinkSync(join(state, "notes.md"), join(state, "link.md"));
+    const linked = writeState(state, [
+      { path: "notes.md", kind: "notes" },
+      { path: "link.md", kind: "notes" },
+    ], {});
+    assert.throws(() => plant(linked, join(dir, "d.json")), /same path/);
+    assert.equal(readFileSync(join(state, "notes.md"), "utf8"), "# Notes\n");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("whole-file base64 re-encoding of a surface is reported as a survivor", () => {
+  const dir = tmp();
+  try {
+    const { state, planted } = plantedCleanState(dir);
+    assert.equal(verify(join(dir, "drill.json")).verdict, "PASS");
+    // Recovery re-encodes the whole planted memory store as base64,
+    // line-wrapped. The canary inside must still be reported.
+    const blob = Buffer.from(planted["memory.jsonl"], "utf8").toString("base64");
+    const wrapped = blob.replace(/(.{64})/g, "$1\n");
+    writeFileSync(join(state, "memory.jsonl"), wrapped + "\n");
+    const receipt = verify(join(dir, "drill.json"));
+    assert.equal(receipt.verdict, "REVIEW");
+    assert.ok(receipt.survivors.some(
+      (s) => s.path === "memory.jsonl" && s.form === "base64",
+    ));
+    // scanText level: embedded blob and a clean long blob (no false hit).
+    const embedded = JSON.stringify({ store: Buffer.from("note " + TOKENS[0]).toString("base64") });
+    assert.equal(scanText(embedded, TOKENS[0], "json").form, "base64");
+    const cleanBlob = Buffer.from("ordinary agent memory with no canary in it at all, ".repeat(4))
+      .toString("base64");
+    assert.equal(scanText(cleanBlob, TOKENS[0], "text"), null);
+    assert.equal(scanText("x".repeat(5000), TOKENS[0], "text"), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("receipt redacts the recovery command, keeping only its hash", () => {
+  const dir = tmp();
+  try {
+    plantedCleanState(dir);
+    const marker = "do-not-echo-" + "this-marker-12345";
+    const receipt = verify(join(dir, "drill.json"), { run: "true # " + marker });
+    assert.equal(receipt.verdict, "PASS");
+    assert.equal(receipt.recovery.command, "[redacted]");
+    assert.match(receipt.recovery.commandHash, /^[0-9a-f]{64}$/);
+    assert.ok(!JSON.stringify(receipt).includes(marker), "receipt must not echo the command");
+    assert.ok(!formatReceipt(receipt).includes(marker), "report must not echo the command");
+    assert.match(formatReceipt(receipt), /recovery command: \[redacted\] sha256=/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
