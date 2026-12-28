@@ -57,7 +57,7 @@ runs:
         node "$GITHUB_ACTION_PATH/dist/cli.js" verify "${args[@]}" > "$RUNNER_TEMP/rollbackproof.json"
         code=$?
         read -r verdict survivors <<EOF2
-        $(node -e 'const fs=require("fs");try{const r=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));console.log(r.verdict,r.survivors.length)}catch{console.log("ERROR 0")}}' "$RUNNER_TEMP/rollbackproof.json")
+        $(node -e 'const fs=require("fs");try{const r=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));console.log(r.verdict,r.survivors.length)}catch{console.log("ERROR 0")}' "$RUNNER_TEMP/rollbackproof.json")
         EOF2
         echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
         echo "survivors=$survivors" >> "$GITHUB_OUTPUT"
