@@ -1,0 +1,67 @@
+name: "rollbackproof"
+description: "Verify an agent recovery drill: scan declared state surfaces for surviving planted canaries and fail CI on DENY or REVIEW."
+author: "TECHDEV"
+branding:
+  icon: "rotate-ccw"
+  color: "red"
+inputs:
+  drill:
+    description: "Drill manifest JSON from rollbackproof plant, relative to the workspace"
+    required: true
+  run:
+    description: "Optional recovery command, executed in the config root before scanning"
+    required: false
+    default: ""
+  receipt:
+    description: "Optional receipt JSON path, relative to the workspace"
+    required: false
+    default: ""
+outputs:
+  verdict:
+    description: "Overall verdict: PASS, REVIEW or DENY"
+    value: ${{ steps.verify.outputs.verdict }}
+  survivors:
+    description: "Surviving canary count"
+    value: ${{ steps.verify.outputs.survivors }}
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+    - name: Build rollbackproof from the action checkout if needed
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        if [ ! -f dist/cli.js ]; then
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts --no-audit --no-fund
+          else
+            npm install --ignore-scripts --no-audit --no-fund
+          fi
+          npm run build
+        fi
+    - name: Verify declared surfaces against the drill
+      id: verify
+      shell: bash
+      env:
+        INPUT_DRILL: ${{ inputs.drill }}
+        INPUT_RUN: ${{ inputs.run }}
+        INPUT_RECEIPT: ${{ inputs.receipt }}
+      run: |
+        set +e
+        args=(--drill "$GITHUB_WORKSPACE/$INPUT_DRILL" --json)
+        if [ -n "$INPUT_RUN" ]; then args+=(--run "$INPUT_RUN"); fi
+        if [ -n "$INPUT_RECEIPT" ]; then args+=(--out "$GITHUB_WORKSPACE/$INPUT_RECEIPT"); fi
+        node "$GITHUB_ACTION_PATH/dist/cli.js" verify "${args[@]}" > "$RUNNER_TEMP/rollbackproof.json"
+        code=$?
+        read -r verdict survivors <<EOF2
+        $(node -e 'const fs=require("fs");try{const r=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));console.log(r.verdict,r.survivors.length)}catch{console.log("ERROR 0")}}' "$RUNNER_TEMP/rollbackproof.json")
+        EOF2
+        echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+        echo "survivors=$survivors" >> "$GITHUB_OUTPUT"
+        human_args=(--drill "$GITHUB_WORKSPACE/$INPUT_DRILL")
+        node "$GITHUB_ACTION_PATH/dist/cli.js" verify "${human_args[@]}" || true
+        echo "rollbackproof verdict: $verdict (survivors $survivors)" >> "$GITHUB_STEP_SUMMARY"
+        exit $code

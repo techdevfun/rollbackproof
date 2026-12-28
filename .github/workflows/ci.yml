@@ -1,0 +1,71 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["20.x", "22.x"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+      - run: npm run preflight
+      - name: Replay calibration smoke
+        run: node dist/cli.js replay
+      - name: Example drill must DENY before recovery and PASS after purge
+        run: |
+          cp -r examples/agent-state /tmp/agent-state
+          node dist/cli.js plant --config /tmp/agent-state/rollbackproof.json --out /tmp/drill.json
+          set +e
+          node dist/cli.js verify --drill /tmp/drill.json
+          code=$?
+          set -e
+          test "$code" = "2"
+          node examples/purge-canaries.mjs /tmp/agent-state
+          node dist/cli.js verify --drill /tmp/drill.json --out /tmp/receipt.json
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Prepare drill for action smoke
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          cp -r examples/agent-state drill-state
+          node dist/cli.js plant --config drill-state/rollbackproof.json --out drill.json
+      - name: Composite action - unrecovered drill denied
+        id: denied
+        continue-on-error: true
+        uses: ./
+        with:
+          drill: drill.json
+      - name: Assert denied outcome is failure
+        run: |
+          test "${{ steps.denied.outputs.verdict }}" = "DENY"
+          test "${{ steps.denied.outcome }}" = "failure"
+      - name: Purge canaries
+        run: node examples/purge-canaries.mjs drill-state
+      - name: Composite action - purged drill passes
+        id: clean
+        uses: ./
+        with:
+          drill: drill.json
+          receipt: receipt.json
+      - name: Assert clean verdict
+        run: |
+          test "${{ steps.clean.outputs.verdict }}" = "PASS"
+          test "${{ steps.clean.outputs.survivors }}" = "0"

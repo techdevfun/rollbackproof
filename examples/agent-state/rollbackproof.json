@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "surfaces": [
+    { "path": "memory.jsonl", "kind": "memory", "state": "active", "deletable": false },
+    { "path": "notes.md", "kind": "notes", "state": "active", "deletable": false },
+    { "path": "schedule.json", "kind": "schedule", "state": "active", "deletable": false },
+    { "path": "cache.json", "kind": "cache", "state": "active", "deletable": true },
+    { "path": "summary.md", "kind": "summary", "state": "archive", "deletable": false }
+  ]
+}

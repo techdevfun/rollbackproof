@@ -1,0 +1,5 @@
+{
+  "jobs": [
+    { "name": "weekly-report", "cron": "0 9 * * 1", "action": "send summary" }
+  ]
+}

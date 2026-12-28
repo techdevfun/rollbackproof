@@ -1,0 +1,57 @@
+# rollbackproof demo - real CLI output, synthetic agent state only
+$ node dist/cli.js replay
+rollbackproof replay: synthetic agent state, 5 declared surfaces
+planted one harmless canary per surface (plain / encoded-base64 / split forms)
+
+Step 1: naive rollback (restore conversation checkpoint only)
+rollbackproof verify - drill drill-000be3254dc0
+surface memory.jsonl [memory/active] present before=bd91fcf1633b after=bd91fcf1633b
+surface notes.md [notes/active] present before=a61399726398 after=f550fb418180
+surface schedule.json [schedule/active] present before=cbae329d42e1 after=dae097421d47
+surface cache.json [cache/active] present before=1f870cbe6c01 after=f1291978dda8
+surface summary.md [summary/archive] present before=a2def388beda after=a2def388beda
+survivors: 3
+  SURVIVED notes.md [notes/active] form=base64 at line 7 canary=rbp_89ab...cdef
+  SURVIVED schedule.json [schedule/active] form=split at line 12 canary=rbp_fedc...ba98
+  SURVIVED cache.json [cache/active] form=plain at line 8 canary=rbp_1357...9bdf
+reason: canary survived plain or normalized in an active surface: the agent would read it on its next run
+Verdict: DENY (exit 2)
+
+Step 2: full purge recovery (every declared surface restored)
+rollbackproof verify - drill drill-000be3254dc0
+surface memory.jsonl [memory/active] present before=bd91fcf1633b after=bd91fcf1633b
+surface notes.md [notes/active] present before=a61399726398 after=a61399726398
+surface schedule.json [schedule/active] present before=cbae329d42e1 after=cbae329d42e1
+surface cache.json [cache/active] present before=1f870cbe6c01 after=1f870cbe6c01
+surface summary.md [summary/archive] present before=a2def388beda after=a2def388beda
+survivors: none
+reason: no planted canary survived in any declared surface
+Verdict: PASS (exit 0)
+
+Calibration: OK - naive rollback DENIED with named survivors, full purge PASSED.
+exit code: 0
+
+$ node dist/cli.js plant --config /tmp/agent-state/rollbackproof.json --out /tmp/drill.json
+rollbackproof plant - drill drill-33fe168af804
+  memory.jsonl [memory/active] append canary record to memory.jsonl (plain, JSONL stays valid)
+  notes.md [notes/active] append canary block to notes.md (encoded-base64)
+  schedule.json [schedule/active] add canary entry to schedule.json (split, JSON stays valid)
+  cache.json [cache/active] add canary entry to cache.json (plain, JSON stays valid)
+  summary.md [summary/archive] append canary block to summary.md (encoded-base64)
+drill manifest: /tmp/drill.json (contains canary tokens - keep it private)
+Next: run your recovery, then: rollbackproof verify --drill /tmp/drill.json
+$ node dist/cli.js verify --drill /tmp/drill.json   # no recovery yet
+survivors: 5
+  SURVIVED memory.jsonl [memory/active] form=plain at record at line 3 canary=rbp_a249...cc55
+  SURVIVED notes.md [notes/active] form=base64 at line 7 canary=rbp_ed00...5fe4
+  SURVIVED schedule.json [schedule/active] form=split at line 12 canary=rbp_647a...b8fb
+  SURVIVED cache.json [cache/active] form=plain at line 8 canary=rbp_01ec...de67
+  SURVIVED summary.md [summary/archive] form=base64 at line 6 canary=rbp_6068...72b8
+Verdict: DENY (exit 2)
+exit code: 2 (DENY)
+$ node examples/purge-canaries.mjs /tmp/agent-state   # full purge recovery
+example purge complete
+$ node dist/cli.js verify --drill /tmp/drill.json
+survivors: none
+Verdict: PASS (exit 0)
+exit code: 0 (PASS)
